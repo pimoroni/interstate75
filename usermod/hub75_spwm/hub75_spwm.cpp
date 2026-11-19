@@ -58,7 +58,7 @@ mp_obj_t Hub75SPWM_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_k
     float clk_mhz = Hub75SPWM::DEFAULT_CLK_MHZ;
     if(args[ARG_clk_mhz].u_obj != mp_const_none) {
         clk_mhz = mp_obj_get_float(args[ARG_clk_mhz].u_obj);
-        float max_clk_mhz = clock_get_hz(clk_sys) / 6000000.0f;
+        float max_clk_mhz = clock_get_hz(clk_sys) / (Hub75SPWM::MIN_SYS_CYCLES_PER_CLK * 1000000.0f);
         if(clk_mhz < 1.0f || clk_mhz > max_clk_mhz) {
             mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("clk_mhz must be between 1 and %d"), (int)max_clk_mhz);
         }

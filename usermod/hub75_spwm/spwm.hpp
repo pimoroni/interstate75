@@ -25,6 +25,7 @@ class Hub75SPWM {
     static const uint PIN_OE = 13;
 
     static constexpr float DEFAULT_CLK_MHZ = 20.0f;
+    static constexpr float MIN_SYS_CYCLES_PER_CLK = 7.5f;
     static const uint MAX_LEVEL = 8191;
     static const uint REGISTER_COUNT = 13;
     static const uint ROW_D1 = 28;
