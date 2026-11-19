@@ -2,6 +2,7 @@ from pimoroni import Button
 from picographics import PicoGraphics, PEN_RGB888, DISPLAY_INTERSTATE75_32X32, DISPLAY_INTERSTATE75_64X32, DISPLAY_INTERSTATE75_96X32, DISPLAY_INTERSTATE75_96X48, DISPLAY_INTERSTATE75_128X32, DISPLAY_INTERSTATE75_64X64, DISPLAY_INTERSTATE75_128X64, DISPLAY_INTERSTATE75_192X64, DISPLAY_INTERSTATE75_256X64, DISPLAY_INTERSTATE75_128X128
 from pimoroni_i2c import PimoroniI2C
 import hub75
+import hub75_spwm
 import plasma
 
 # Index Constants
@@ -30,6 +31,7 @@ class Interstate75:
 
     PANEL_GENERIC = hub75.PANEL_GENERIC
     PANEL_FM6126A = hub75.PANEL_FM6126A
+    PANEL_DP3364S = 0x100
     COLOR_ORDER_RGB = hub75.COLOR_ORDER_RGB
     COLOR_ORDER_RBG = hub75.COLOR_ORDER_RBG
     COLOR_ORDER_GRB = hub75.COLOR_ORDER_GRB
@@ -51,7 +53,10 @@ class Interstate75:
             out_width = 256
             out_height = 64
 
-        self.hub75 = hub75.Hub75(out_width, out_height, panel_type=panel_type, stb_invert=stb_invert, color_order=color_order)
+        if panel_type == self.PANEL_DP3364S:
+            self.hub75 = hub75_spwm.Hub75SPWM(out_width, out_height)
+        else:
+            self.hub75 = hub75.Hub75(out_width, out_height, panel_type=panel_type, stb_invert=stb_invert, color_order=color_order)
         self.hub75.start()
         self._switch_pins = self.SWITCH_PINS
 
