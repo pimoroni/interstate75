@@ -1,4 +1,5 @@
 #include "spwm.hpp"
+#include "hardware/clocks.h"
 #include "libraries/pico_graphics/pico_graphics.hpp"
 #include "micropython/modules/util.hpp"
 
@@ -17,6 +18,7 @@ typedef struct _Hub75SPWM_obj_t {
     Hub75SPWM *driver;
     uint8_t *front_buffer;
     uint8_t *back_buffer;
+    uint16_t *mux_table;
 } _Hub75SPWM_obj_t;
 
 void Hub75SPWM_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
@@ -56,8 +58,9 @@ mp_obj_t Hub75SPWM_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_k
     float clk_mhz = Hub75SPWM::DEFAULT_CLK_MHZ;
     if(args[ARG_clk_mhz].u_obj != mp_const_none) {
         clk_mhz = mp_obj_get_float(args[ARG_clk_mhz].u_obj);
-        if(clk_mhz < 1.0f || clk_mhz > 50.0f) {
-            mp_raise_ValueError(MP_ERROR_TEXT("clk_mhz must be between 1 and 50"));
+        float max_clk_mhz = clock_get_hz(clk_sys) / 6000000.0f;
+        if(clk_mhz < 1.0f || clk_mhz > max_clk_mhz) {
+            mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("clk_mhz must be between 1 and %d"), (int)max_clk_mhz);
         }
     }
 
@@ -66,7 +69,8 @@ mp_obj_t Hub75SPWM_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_k
     _Hub75SPWM_obj_t *self = mp_obj_malloc_with_finaliser(_Hub75SPWM_obj_t, &Hub75SPWM_type);
     self->front_buffer = m_new(uint8_t, size);
     self->back_buffer = m_new(uint8_t, size);
-    self->driver = m_new_class(Hub75SPWM, width, height, self->front_buffer, self->back_buffer, clk_mhz);
+    self->mux_table = m_new(uint16_t, Hub75SPWM::mux_table_size(width, height));
+    self->driver = m_new_class(Hub75SPWM, width, height, self->front_buffer, self->back_buffer, self->mux_table, clk_mhz);
 
     return MP_OBJ_FROM_PTR(self);
 }

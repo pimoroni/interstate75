@@ -27,6 +27,10 @@ class Hub75SPWM {
     static constexpr float DEFAULT_CLK_MHZ = 20.0f;
     static const uint MAX_LEVEL = 8191;
     static const uint REGISTER_COUNT = 13;
+    static const uint ROW_D1 = 28;
+    static const uint ROW_D2 = 4;
+    static const uint ROW_D3 = 96;
+    static const uint ROW_CLOCKS = ROW_D1 + ROW_D2 + ROW_D3;
 
     uint width;
     uint height;
@@ -38,24 +42,25 @@ class Hub75SPWM {
 
     uint8_t *front_buffer;
     uint8_t *back_buffer;
+    uint16_t *mux_table;
+    uint mux_count;
 
     volatile State state = STOPPED;
-    volatile uint row = 0;
     volatile bool swap_pending = false;
     volatile bool blank_requested = false;
     volatile bool blank_uploading = false;
 
-    Hub75SPWM(uint width, uint height, uint8_t *front_buffer, uint8_t *back_buffer, float clk_mhz = DEFAULT_CLK_MHZ);
+    Hub75SPWM(uint width, uint height, uint8_t *front_buffer, uint8_t *back_buffer, uint16_t *mux_table, float clk_mhz = DEFAULT_CLK_MHZ);
     ~Hub75SPWM();
 
     static size_t buffer_size(uint width, uint height);
+    static uint mux_table_size(uint width, uint height);
 
     void start();
     void stop();
     void clear();
     void update(PicoGraphics *graphics);
 
-    void row_irq();
     void frame_irq();
     void dma_irq();
 
@@ -64,16 +69,19 @@ class Hub75SPWM {
     int sm_data = -1;
     int sm_lat = -1;
     int sm_cnt = -1;
+    int sm_mux = -1;
     uint data_offset = 0;
     uint lat_offset = 0;
     uint cnt_offset = 0;
+    uint mux_offset = 0;
     pio_sm_config data_config;
     pio_sm_config lat_config;
     pio_sm_config cnt_config;
+    pio_sm_config mux_config;
     bool lat_on_latch_pin = true;
 
     int dma_channel = -1;
-    int frame_irq_num = -1;
+    int mux_dma_channel = -1;
 
     uint16_t registers[REGISTER_COUNT];
     uint register_index = 0;
@@ -87,7 +95,8 @@ class Hub75SPWM {
     void start_dclk();
     void send_register(uint16_t value);
     void begin_data();
-    void set_mux(uint mux_row);
+    void wait_for_data_idle();
+    void start_free_clk();
     void wait_for_swap();
     void write_pixel(uint x, uint y, RGB888 color);
     inline void write_position(uint32_t *base, RGB888 top, RGB888 bottom);

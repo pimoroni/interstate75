@@ -16,11 +16,11 @@ no_latch:
     jmp x--, data_loop      side 0
     set pins, 0             side 0
     mov pins, null          side 0
-    irq nowait 7            side 0
 .wrap
 
 .program spwm_clk_lat
 .side_set 1
+public command:
 .wrap_target
     pull block              side 0
     out pins, 1             side 0
@@ -45,4 +45,10 @@ count_clk:
     jmp x--, count_clk
     jmp y--, next_phase
     mov osr, isr
+.wrap
+
+.program spwm_mux
+.wrap_target
+    wait 1 irq 0
+    out exec, 16
 .wrap

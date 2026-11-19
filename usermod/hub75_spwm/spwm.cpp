@@ -18,14 +18,6 @@ static const uint16_t DP3364S_REGISTERS[Hub75SPWM::REGISTER_COUNT] = {
     0x0c88, 0x0d12, 0x1100
 };
 
-static const uint ROW_D1 = 28;
-static const uint ROW_D2 = 4;
-static const uint ROW_D3 = 96;
-
-static void __not_in_flash_func(row_handler)() {
-    if(active) active->row_irq();
-}
-
 static void frame_handler() {
     if(active) active->frame_irq();
 }
@@ -38,12 +30,18 @@ static inline uint32_t txstall_mask(uint sm) {
     return 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);
 }
 
-Hub75SPWM::Hub75SPWM(uint width, uint height, uint8_t *front_buffer, uint8_t *back_buffer, float clk_mhz)
- : width(width), height(height), clk_mhz(clk_mhz), front_buffer(front_buffer), back_buffer(back_buffer) {
+Hub75SPWM::Hub75SPWM(uint width, uint height, uint8_t *front_buffer, uint8_t *back_buffer, uint16_t *mux_table, float clk_mhz)
+ : width(width), height(height), clk_mhz(clk_mhz), front_buffer(front_buffer), back_buffer(back_buffer), mux_table(mux_table) {
     scan = height / 2;
     x_len = width;
     row_bytes = 16 * x_len;
     frame_bytes = buffer_size(width, height);
+
+    mux_count = mux_table_size(width, height);
+    for(uint i = 0; i < mux_count - 1; i++) {
+        mux_table[i] = pio_encode_set(pio_pins, (i + 1) % scan);
+    }
+    mux_table[mux_count - 1] = pio_encode_irq_set(false, 1);
 
     memset(front_buffer, 0, frame_bytes);
     memset(back_buffer, 0, frame_bytes);
@@ -75,11 +73,19 @@ size_t Hub75SPWM::buffer_size(uint width, uint height) {
     return (size_t)width * height * 8;
 }
 
+uint Hub75SPWM::mux_table_size(uint width, uint height) {
+    uint scan = height / 2;
+    uint frame_clocks = width * (1 + 16 * scan);
+    uint row = frame_clocks / ROW_CLOCKS + 1;
+    while((row + 1) % scan != 0) row++;
+    return row + 1;
+}
+
 void Hub75SPWM::configure_lat_pin(uint pin) {
     pio_sm_set_consecutive_pindirs(pio, sm_lat, pin, 1, true);
     pio_gpio_init(pio, pin);
     sm_config_set_out_pins(&lat_config, pin, 1);
-    pio_sm_init(pio, sm_lat, lat_offset, &lat_config);
+    pio_sm_init(pio, sm_lat, lat_offset + spwm_clk_lat_offset_command, &lat_config);
     pio_sm_set_enabled(pio, sm_lat, true);
     lat_on_latch_pin = pin == PIN_LAT;
 }
@@ -128,15 +134,24 @@ void Hub75SPWM::send_register(uint16_t value) {
     }
     pio_sm_init(pio, sm_data, data_offset, &data_config);
     pio_sm_set_enabled(pio, sm_data, true);
-    pio_interrupt_clear(pio, 7);
     uint32_t transfers = x_len - 1;
     uint32_t before_latch = x_len - 6;
     pio_sm_put_blocking(pio, sm_data, (before_latch << 16) | transfers);
     for(uint i = 0; i < x_len; i++) {
         pio_sm_put_blocking(pio, sm_data, pattern[i % 16]);
     }
-    while(!pio_interrupt_get(pio, 7)) {}
-    pio_interrupt_clear(pio, 7);
+    wait_for_data_idle();
+}
+
+void Hub75SPWM::wait_for_data_idle() {
+    while(!pio_sm_is_tx_fifo_empty(pio, sm_data)) {}
+    pio->fdebug = txstall_mask(sm_data);
+    while(!(pio->fdebug & txstall_mask(sm_data))) {}
+}
+
+void Hub75SPWM::start_free_clk() {
+    pio_sm_init(pio, sm_lat, lat_offset + spwm_clk_lat_offset_free_clk, &lat_config);
+    pio_sm_set_enabled(pio, sm_lat, true);
 }
 
 void Hub75SPWM::begin_data() {
@@ -148,31 +163,19 @@ void Hub75SPWM::begin_data() {
     dma_channel_transfer_from_buffer_now(dma_channel, front_buffer, frame_bytes);
 }
 
-void Hub75SPWM::set_mux(uint mux_row) {
-    gpio_put_masked(((1u << PIN_MUX_COUNT) - 1) << PIN_MUX_BASE, (mux_row & ((1u << PIN_MUX_COUNT) - 1)) << PIN_MUX_BASE);
-}
-
-void __not_in_flash_func(Hub75SPWM::row_irq)() {
-    pio_interrupt_clear(pio, 0);
-    set_mux(row);
-    if(row == 0 && state == FREE) {
-        pio_sm_set_enabled(pio, sm_cnt, false);
-        pio_sm_set_enabled(pio, sm_lat, false);
-        state = COMMAND;
-        irq_set_pending(frame_irq_num);
-        return;
-    }
-    row++;
-    if(row >= scan) row = 0;
-}
-
 void Hub75SPWM::frame_irq() {
-    if(state != COMMAND) return;
+    pio_interrupt_clear(pio, 1);
+    if(state != FREE) return;
+    state = COMMAND;
 
-    pio_sm_set_enabled(pio, sm_lat, false);
-    pio_sm_exec(pio, sm_lat, pio_encode_jmp(lat_offset));
     pio_sm_set_enabled(pio, sm_cnt, false);
-    pio_sm_init(pio, sm_lat, lat_offset, &lat_config);
+    pio_sm_set_enabled(pio, sm_lat, false);
+    pio_sm_set_enabled(pio, sm_mux, false);
+    pio_sm_init(pio, sm_mux, mux_offset, &mux_config);
+    pio_sm_exec(pio, sm_mux, pio_encode_set(pio_pins, 0));
+    pio_interrupt_clear(pio, 0);
+    pio_sm_set_enabled(pio, sm_mux, true);
+    pio_sm_init(pio, sm_lat, lat_offset + spwm_clk_lat_offset_command, &lat_config);
     pio_sm_set_enabled(pio, sm_lat, true);
 
     bool halt = blank_uploading;
@@ -191,8 +194,6 @@ void Hub75SPWM::frame_irq() {
     send_vsync();
     send_clocks(16, 0);
     send_latches(14);
-    set_mux(0);
-    row = 1;
     send_oe(12);
     send_clocks(88, 0);
     pio_sm_set_enabled(pio, sm_lat, false);
@@ -203,6 +204,7 @@ void Hub75SPWM::frame_irq() {
         return;
     }
 
+    dma_channel_transfer_from_buffer_now(mux_dma_channel, mux_table, mux_count);
     start_dclk();
     send_register(registers[register_index]);
     register_index = (register_index + 1) % REGISTER_COUNT;
@@ -215,32 +217,25 @@ void Hub75SPWM::dma_irq() {
     if(dma_channel < 0 || !dma_channel_get_irq0_status(dma_channel)) return;
     dma_channel_acknowledge_irq0(dma_channel);
 
-    while(!pio_sm_is_tx_fifo_empty(pio, sm_data)) {}
-    pio->fdebug = txstall_mask(sm_data);
-    while(!(pio->fdebug & txstall_mask(sm_data))) {}
+    wait_for_data_idle();
     pio_sm_set_enabled(pio, sm_data, false);
 
-    pio_sm_init(pio, sm_lat, lat_offset + spwm_clk_lat_offset_free_clk, &lat_config);
-    pio_sm_set_enabled(pio, sm_lat, true);
     state = FREE;
+    start_free_clk();
 }
 
 void Hub75SPWM::start() {
     if(active) return;
 
-    for(uint pin = PIN_MUX_BASE; pin < PIN_MUX_BASE + PIN_MUX_COUNT; pin++) {
-        gpio_init(pin);
-        gpio_set_dir(pin, true);
-        gpio_put(pin, 0);
-    }
-
     sm_data = pio_claim_unused_sm(pio, true);
     sm_lat = pio_claim_unused_sm(pio, true);
     sm_cnt = pio_claim_unused_sm(pio, true);
+    sm_mux = pio_claim_unused_sm(pio, true);
 
     data_offset = pio_add_program(pio, &spwm_data_program);
     lat_offset = pio_add_program(pio, &spwm_clk_lat_program);
     cnt_offset = pio_add_program(pio, &spwm_clk_cnt_program);
+    mux_offset = pio_add_program(pio, &spwm_mux_program);
 
     float sys_mhz = clock_get_hz(clk_sys) / 1000000.0f;
     float data_divider = std::max(1.0f, sys_mhz / (clk_mhz * 6.0f));
@@ -252,6 +247,9 @@ void Hub75SPWM::start() {
     pio_gpio_init(pio, PIN_CLK);
     pio_gpio_init(pio, PIN_LAT);
     pio_gpio_init(pio, PIN_OE);
+    for(uint pin = PIN_MUX_BASE; pin < PIN_MUX_BASE + PIN_MUX_COUNT; pin++) {
+        pio_gpio_init(pio, pin);
+    }
 
     data_config = spwm_data_program_get_default_config(data_offset);
     pio_sm_set_consecutive_pindirs(pio, sm_data, PIN_DATA_BASE, 6, true);
@@ -277,6 +275,22 @@ void Hub75SPWM::start() {
     sm_config_set_out_shift(&cnt_config, true, false, 24);
     pio_sm_init(pio, sm_cnt, cnt_offset, &cnt_config);
 
+    mux_config = spwm_mux_program_get_default_config(mux_offset);
+    pio_sm_set_consecutive_pindirs(pio, sm_mux, PIN_MUX_BASE, PIN_MUX_COUNT, true);
+    pio_sm_set_pins_with_mask(pio, sm_mux, 0, ((1u << PIN_MUX_COUNT) - 1) << PIN_MUX_BASE);
+    sm_config_set_set_pins(&mux_config, PIN_MUX_BASE, PIN_MUX_COUNT);
+    sm_config_set_out_shift(&mux_config, true, true, 16);
+    sm_config_set_clkdiv(&mux_config, 1.0f);
+    pio_sm_init(pio, sm_mux, mux_offset, &mux_config);
+    pio_sm_set_enabled(pio, sm_mux, true);
+
+    mux_dma_channel = dma_claim_unused_channel(true);
+    dma_channel_config mux_dma_config = dma_channel_get_default_config(mux_dma_channel);
+    channel_config_set_transfer_data_size(&mux_dma_config, DMA_SIZE_16);
+    channel_config_set_read_increment(&mux_dma_config, true);
+    channel_config_set_dreq(&mux_dma_config, pio_get_dreq(pio, sm_mux, true));
+    dma_channel_configure(mux_dma_channel, &mux_dma_config, &pio->txf[sm_mux], nullptr, mux_count, false);
+
     dma_channel = dma_claim_unused_channel(true);
     dma_channel_config dma_config = dma_channel_get_default_config(dma_channel);
     channel_config_set_transfer_data_size(&dma_config, DMA_SIZE_8);
@@ -285,21 +299,15 @@ void Hub75SPWM::start() {
     dma_channel_configure(dma_channel, &dma_config, &pio->txf[sm_data], nullptr, frame_bytes, false);
 
     active = this;
-    state = COMMAND;
-
-    uint row_irq_num = pio_get_irq_num(pio, 1);
-    pio_set_irq1_source_enabled(pio, pis_interrupt0, true);
-    irq_set_exclusive_handler(row_irq_num, row_handler);
-    irq_set_priority(row_irq_num, PICO_HIGHEST_IRQ_PRIORITY);
-    irq_set_enabled(row_irq_num, true);
+    state = FREE;
 
     dma_channel_set_irq0_enabled(dma_channel, true);
     irq_add_shared_handler(DMA_IRQ_0, dma_handler, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
     irq_set_enabled(DMA_IRQ_0, true);
 
-    frame_irq_num = user_irq_claim_unused(true);
+    uint frame_irq_num = pio_get_irq_num(pio, 1);
+    pio_set_irq1_source_enabled(pio, pis_interrupt1, true);
     irq_set_exclusive_handler(frame_irq_num, frame_handler);
-    irq_set_priority(frame_irq_num, PICO_LOWEST_IRQ_PRIORITY);
     irq_set_enabled(frame_irq_num, true);
     irq_set_pending(frame_irq_num);
 }
@@ -322,17 +330,10 @@ void Hub75SPWM::stop() {
 }
 
 void Hub75SPWM::teardown() {
-    uint row_irq_num = pio_get_irq_num(pio, 1);
-    irq_set_enabled(row_irq_num, false);
-    pio_set_irq1_source_enabled(pio, pis_interrupt0, false);
-    irq_remove_handler(row_irq_num, row_handler);
-
-    if(frame_irq_num >= 0) {
-        irq_set_enabled(frame_irq_num, false);
-        irq_remove_handler(frame_irq_num, frame_handler);
-        user_irq_unclaim(frame_irq_num);
-        frame_irq_num = -1;
-    }
+    uint frame_irq_num = pio_get_irq_num(pio, 1);
+    irq_set_enabled(frame_irq_num, false);
+    pio_set_irq1_source_enabled(pio, pis_interrupt1, false);
+    irq_remove_handler(frame_irq_num, frame_handler);
 
     if(dma_channel >= 0) {
         dma_channel_set_irq0_enabled(dma_channel, false);
@@ -343,7 +344,13 @@ void Hub75SPWM::teardown() {
         dma_channel = -1;
     }
 
-    int machines[3] = {sm_data, sm_lat, sm_cnt};
+    if(mux_dma_channel >= 0) {
+        dma_channel_abort(mux_dma_channel);
+        dma_channel_unclaim(mux_dma_channel);
+        mux_dma_channel = -1;
+    }
+
+    int machines[4] = {sm_data, sm_lat, sm_cnt, sm_mux};
     for(int sm : machines) {
         if(sm >= 0) {
             pio_sm_set_enabled(pio, sm, false);
@@ -354,7 +361,8 @@ void Hub75SPWM::teardown() {
     if(sm_data >= 0) pio_remove_program(pio, &spwm_data_program, data_offset);
     if(sm_lat >= 0) pio_remove_program(pio, &spwm_clk_lat_program, lat_offset);
     if(sm_cnt >= 0) pio_remove_program(pio, &spwm_clk_cnt_program, cnt_offset);
-    sm_data = sm_lat = sm_cnt = -1;
+    if(sm_mux >= 0) pio_remove_program(pio, &spwm_mux_program, mux_offset);
+    sm_data = sm_lat = sm_cnt = sm_mux = -1;
 
     for(uint pin = PIN_DATA_BASE; pin <= PIN_OE; pin++) {
         gpio_init(pin);
